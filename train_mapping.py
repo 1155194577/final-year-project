@@ -21,13 +21,14 @@ kNN-VC conversion itself (an upper bound on how close this pipeline can get).
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 import torch
 
-from backbone import load_model, load_audio
+from backbone import choose_device, load_model, load_audio
 from speech_edit import code_space_frames, decode_sum
 
 ROOT = Path(__file__).parent
@@ -37,8 +38,11 @@ SR = 16000
 
 
 def encode_pair_sides(model, path, n_q):
-    total, _ = code_space_frames(model, load_audio(path, model.sample_rate), n_q)
-    return total                      # [T, dim] cumulative RVQ sum
+    device = next(model.parameters()).device
+    wav = load_audio(path, model.sample_rate).to(device)
+    with torch.no_grad():
+        total, _ = code_space_frames(model, wav, n_q)
+    return total.T.cpu()              # [T, dim] cumulative RVQ sum
 
 
 def resample_frames(x, n):
@@ -62,7 +66,10 @@ def fit_ridge(X, Y, lam):
     mu_x, mu_y = X.mean(0), Y.mean(0)
     Xc, Yc = X - mu_x, Y - mu_y
     d = X.shape[1]
-    W = torch.linalg.solve(Xc.T @ Xc + lam * torch.eye(d, dtype=X.dtype), Xc.T @ Yc)
+    W = torch.linalg.solve(
+        Xc.T @ Xc + lam * torch.eye(d, dtype=X.dtype, device=X.device),
+        Xc.T @ Yc,
+    )
     resid = ((Xc @ W - Yc).norm() / Yc.norm()).item()
     return {"W": W, "mu_x": mu_x, "mu_y": mu_y}, resid
 
@@ -112,18 +119,24 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--n-q", type=int, default=8, help="RVQ depth of the code space (1-based)")
     parser.add_argument("--holdout", type=int, default=4, help="pairs held out for evaluation")
-    parser.add_argument("--device", default="mps")
+    parser.add_argument("--model-dir", default=os.environ.get("MODEL_DIR"),
+                        help="SpeechTokenizer checkpoint dir (defaults to $MODEL_DIR)")
+    parser.add_argument("--device", default=None)
     parser.add_argument("--skip-eval", action="store_true", help="fit only, no decoding/SC")
     args = parser.parse_args()
 
     pairs = json.loads(Path(args.pairs).read_text(encoding="utf-8"))
-    if len(pairs) <= args.holdout:
+    if args.holdout < 0 or len(pairs) <= args.holdout:
         raise SystemExit(f"only {len(pairs)} pairs; need more than --holdout {args.holdout}")
-    train_pairs, eval_pairs = pairs[:-args.holdout], pairs[-args.holdout:]
+    if args.holdout == 0:
+        train_pairs, eval_pairs = pairs, []
+    else:
+        train_pairs, eval_pairs = pairs[:-args.holdout], pairs[-args.holdout:]
     print(f"{len(pairs)} pairs: {len(train_pairs)} train / {len(eval_pairs)} eval "
           f"({pairs[0]['source_speaker']} -> {pairs[0]['target_speaker']})")
 
-    model = load_model(None, args.device)
+    device = choose_device(args.device)
+    model = load_model(args.model_dir, device)
     n_q = args.n_q
     print("encoding pairs in code space ...")
     train_x, train_y = [], []
@@ -144,7 +157,7 @@ def main():
         params, resid = fit_diag(X, Y)
         print(f"diag: mean gain {params['a'].mean():.4f}, relative residual {resid:.1%}")
     else:
-        params, resid = fit_mlp(X, Y, args.hidden, args.epochs, args.lr, args.device)
+        params, resid = fit_mlp(X, Y, args.hidden, args.epochs, args.lr, device)
         print(f"mlp: hidden {args.hidden}, {args.epochs} epochs")
 
     with torch.no_grad():
@@ -153,22 +166,19 @@ def main():
     tgt_scale = (Y - Y.mean(0)).pow(2).mean().item()
     print(f"frame MSE on train pairs: {fit_mse:.2f} (target variance {tgt_scale:.2f})")
 
-    if args.skip_eval:
+    if args.skip_eval or not eval_pairs:
         return
 
-    from knn_vc_run import f0_estimate, load_models, speaker_similarity
+    from knn_vc_run import f0_estimate, load16k, load_models, speaker_similarity
 
     data_root = Path(pairs[0]["data_root"])
     meta = json.loads((data_root / "metadata.json").read_text(encoding="utf-8"))["files"]
     target = str(pairs[0]["target_speaker"])
     ref_entries = [e for e in meta if str(e["speaker_id"]) == target][:5]
-    knnvc = load_models(args.device)
+    knnvc = load_models(str(device))
     ref_wavs = []
     for e in ref_entries:
-        w, sr = sf.read(data_root / e["file"], dtype="float32")
-        if sr != SR:
-            w = np.interp(np.arange(0, len(w) * SR / sr),
-                          np.arange(len(w)) * SR / sr, w).astype("float32")
+        w = load16k(data_root / e["file"])[0].numpy()
         ref_wavs.append(w[: SR * 4] if len(w) > SR * 4 else w)
 
     OUT.mkdir(parents=True, exist_ok=True)
@@ -176,13 +186,11 @@ def main():
     rows = []
     for p in eval_pairs:
         x = encode_pair_sides(model, p["source_file"], n_q)
-        y = encode_pair_sides(model, p["converted_file"], n_q)
-        x, y = align(x, y)
         with torch.no_grad():
             mapped = apply_map(params, args.mode, x)
-            wav_identity = decode_sum(model, x.T).cpu().numpy()
-            wav_mapped = decode_sum(model, mapped.T).cpu().numpy()
-        wav_knnvc, _ = sf.read(p["converted_file"], dtype="float32")
+            wav_identity = decode_sum(model, x.T.to(device)).cpu().numpy()
+            wav_mapped = decode_sum(model, mapped.T.to(device)).cpu().numpy()
+        wav_knnvc = load16k(p["converted_file"])[0].numpy()
         clip = p["id"]
         for name, wav in (("source", wav_identity), ("mapped", wav_mapped),
                           ("knn-vc", wav_knnvc)):
